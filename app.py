@@ -5,6 +5,7 @@ import pandas as pd
 import streamlit as st
 
 import artykuly as art
+import baza as b
 import matcher as m
 
 st.set_page_config(page_title="Dopasowanie postów FB do artykułów",
@@ -20,9 +21,13 @@ def _secret(nazwa, domyslnie=None):
         return domyslnie
 
 
+def _lokalnie() -> bool:
+    return os.environ.get("ALLOW_NO_LOGIN") == "1"
+
+
 def wymagaj_logowania():
     # tylko do pracy lokalnej: ALLOW_NO_LOGIN=1 streamlit run app.py
-    if os.environ.get("ALLOW_NO_LOGIN") == "1":
+    if _lokalnie():
         return
 
     if _secret("auth") is None:
@@ -49,16 +54,24 @@ def wymagaj_logowania():
         st.button("Wyloguj", on_click=st.logout)
 
 
+def czy_admin() -> bool:
+    """Kto może zasilać bazę: ADMIN_EMAILS w Secrets (lokalnie zawsze tak)."""
+    if _lokalnie():
+        return True
+    adm = [str(e).lower() for e in (_secret("ADMIN_EMAILS", []) or [])]
+    return str(st.user.get("email") or "").lower() in adm
+
+
 # ---------- cache ----------
 
-@st.cache_data(show_spinner="Wczytywanie CSV…", max_entries=3)
-def wczytaj_csv_cached(data: bytes):
-    return m.wczytaj_csv_bytes(data)
+@st.cache_data(show_spinner="Wczytywanie bazy postów…", max_entries=2)
+def baza_cached(wersja: float):
+    return b.wczytaj_baze()
 
 
-@st.cache_data(show_spinner="Budowanie indeksu postów…", max_entries=3)
-def indeks_cached(df: pd.DataFrame):
-    return m.przygotuj_indeks(df)
+@st.cache_data(show_spinner="Budowanie indeksu postów…", max_entries=2)
+def indeks_cached(wersja: float):
+    return m.przygotuj_indeks(baza_cached(wersja))
 
 
 @st.cache_data(show_spinner="Pobieranie artykułów…", ttl=600, max_entries=10)
@@ -75,11 +88,58 @@ def tabela_pobranych(pobrane: dict) -> pd.DataFrame:
     return pd.DataFrame(wiersze)
 
 
+# ---------- panel bazy postów ----------
+
+def panel_bazy(df, wersja):
+    with st.expander("📦 Baza postów FB", expanded=df is None):
+        if df is None:
+            st.warning("Baza jest pusta. Wgraj pierwszy eksport CSV z Mety.")
+        else:
+            d = b.daty(df).dropna()
+            zakres = f", publikacje: {d.min():%d.%m.%Y} – {d.max():%d.%m.%Y}" if len(d) else ""
+            st.write(f"Postów w bazie: **{len(df)}**{zakres}")
+
+        if not czy_admin():
+            if df is None:
+                st.info("Poproś administratora o wgranie bazy.")
+            return
+
+        pliki = st.file_uploader("Dodaj eksporty z Meta (CSV, można kilka naraz)",
+                                 type=["csv"], accept_multiple_files=True, key="import_csv")
+        nowe = []
+        for p in pliki or []:
+            try:
+                nowe.append((p.name, m.wczytaj_csv_bytes(p.getvalue())))
+            except ValueError as e:
+                st.error(f"{p.name}: {e}")
+
+        symulowana = df
+        for nazwa, ndf in sorted(nowe, key=lambda x: b.daty(x[1]).max()
+                                 if b.daty(x[1]).notna().any() else pd.Timestamp.min):
+            pod = b.podglad_importu(symulowana, ndf)
+            st.caption(f"**{nazwa}**: {pod['wierszy']} wierszy → "
+                       f"nowych {pod['nowe']}, aktualizacji {pod['aktualizacje']}")
+            if pod["luka"]:
+                st.warning(f"Luka w danych: brak postów od {pod['luka'][0]:%d.%m.%Y} "
+                           f"do {pod['luka'][1]:%d.%m.%Y}.")
+            symulowana = b.polacz(symulowana, ndf, nazwa)
+
+        if nowe and st.button("Dodaj do bazy", type="primary"):
+            b.zapisz_baze(symulowana)
+            st.cache_data.clear()
+            st.success("Baza zaktualizowana.")
+            st.rerun()
+
+
 # ---------- UI ----------
 
 wymagaj_logowania()
 st.title("🔗 Dopasowanie postów z Facebooka do artykułów")
-st.caption("Pliki są przetwarzane w pamięci i nie są zapisywane na serwerze.")
+st.caption("Baza postów jest przechowywana na serwerze; pliki z linkami przetwarzane są w pamięci.")
+
+wersja = b.wersja()
+baza_df = baza_cached(wersja)
+panel_bazy(baza_df, wersja)
 
 with st.sidebar:
     st.header("Ustawienia dopasowania")
@@ -117,13 +177,11 @@ with st.sidebar:
                        waga_leadu=waga_leadu)
     leady_ust = (pobierz_leady, selektor.strip(), max_akapitow)
 
-c1, c2 = st.columns(2)
-csv_file = c1.file_uploader("1. CSV z Facebooka", type=["csv"])
-art_file = c2.file_uploader("2. Linki do artykułów (.txt/.csv)", type=["txt", "csv"])
+art_file = st.file_uploader("Linki do artykułów (.txt/.csv)", type=["txt", "csv"])
 
-if st.button("Szukaj", type="primary", disabled=not (csv_file and art_file)):
+if st.button("Szukaj", type="primary", disabled=not (baza_df is not None and art_file)):
     try:
-        df = wczytaj_csv_cached(csv_file.getvalue())
+        df = baza_df
         linki = m.wczytaj_linki_bytes(art_file.getvalue())
         if not linki:
             st.error("W pliku z artykułami nie znaleziono żadnych linków.")
@@ -140,7 +198,7 @@ if st.button("Szukaj", type="primary", disabled=not (csv_file and art_file)):
             pobrane = pobierz_cached(tuple(do_pobrania), selektor.strip(), max_akapitow)
             teksty_art = {u: d["tekst"] for u, d in pobrane.items() if d["tekst"]}
 
-        ind = indeks_cached(df)
+        ind = indeks_cached(wersja)
         wyniki_dop, szczegoly = m.dopasuj(ind, nieznalezione, ust, teksty_art)
         raport_txt, raport_df = m.zbuduj_raport(wyniki_std, wyniki_dop)
         st.session_state["wynik"] = {
@@ -171,7 +229,7 @@ if w:
     k[2].metric("Po słownictwie", len(art_dop))
     k[3].metric("Rekordów (z duplikatami)", len(w["wyniki_dop"]))
     k[4].metric("Bez posta", len(brak))
-    st.caption(f"Postów w CSV: {w['n_posty']}, w tym bez tekstu lub krótkich: {w['n_pustych']} "
+    st.caption(f"Postów w bazie: {w['n_posty']}, w tym bez tekstu lub krótkich: {w['n_pustych']} "
                "(nie da się ich dopasować po słowach).")
 
     t1, t2, t3, t4 = st.tabs(["Wyniki", "Bez posta", "Diagnostyka", "Pobierz"])
