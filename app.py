@@ -55,11 +55,8 @@ def wymagaj_logowania():
 
 
 def czy_admin() -> bool:
-    """Kto może zasilać bazę: ADMIN_EMAILS w Secrets (lokalnie zawsze tak)."""
-    if _lokalnie():
-        return True
-    adm = [str(e).lower() for e in (_secret("ADMIN_EMAILS", []) or [])]
-    return str(st.user.get("email") or "").lower() in adm
+    """Każdy zalogowany użytkownik (przeszedł już sprawdzenie ALLOWED_EMAILS) może zasilać bazę."""
+    return True
 
 
 # ---------- cache ----------
