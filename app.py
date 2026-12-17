@@ -62,12 +62,12 @@ def czy_admin() -> bool:
 # ---------- cache ----------
 
 @st.cache_data(show_spinner="Wczytywanie bazy postów…", max_entries=2)
-def baza_cached(wersja: float):
+def baza_cached(wersja: str):
     return b.wczytaj_baze()
 
 
 @st.cache_data(show_spinner="Budowanie indeksu postów…", max_entries=2)
-def indeks_cached(wersja: float):
+def indeks_cached(wersja: str):
     return m.przygotuj_indeks(baza_cached(wersja))
 
 
@@ -90,43 +90,16 @@ def tabela_pobranych(pobrane: dict) -> pd.DataFrame:
 def panel_bazy(df, wersja):
     with st.expander("📦 Baza postów FB", expanded=df is None):
         if df is None:
-            st.warning("Baza jest pusta. Wgraj pierwszy eksport CSV z Mety.")
-        else:
-            d = b.daty(df).dropna()
-            zakres = f", publikacje: {d.min():%d.%m.%Y} – {d.max():%d.%m.%Y}" if len(d) else ""
-            st.write(f"Postów w bazie: **{len(df)}**{zakres}")
-
-        if not czy_admin():
-            if df is None:
-                st.info("Poproś administratora o wgranie bazy.")
+            st.warning("Baza jest pusta. Wgraj pliki CSV do folderu `dane/` w repozytorium GitHub.")
             return
-
-        pliki = st.file_uploader("Dodaj eksporty z Meta (CSV, można kilka naraz)",
-                                 type=["csv"], accept_multiple_files=True, key="import_csv")
-        nowe = []
-        for p in pliki or []:
-            try:
-                nowe.append((p.name, m.wczytaj_csv_bytes(p.getvalue())))
-            except ValueError as e:
-                st.error(f"{p.name}: {e}")
-
-        symulowana = df
-        for nazwa, ndf in sorted(nowe, key=lambda x: b.daty(x[1]).max()
-                                 if b.daty(x[1]).notna().any() else pd.Timestamp.min):
-            pod = b.podglad_importu(symulowana, ndf)
-            st.caption(f"**{nazwa}**: {pod['wierszy']} wierszy → "
-                       f"nowych {pod['nowe']}, aktualizacji {pod['aktualizacje']}")
-            if pod["luka"]:
-                st.warning(f"Luka w danych: brak postów od {pod['luka'][0]:%d.%m.%Y} "
-                           f"do {pod['luka'][1]:%d.%m.%Y}.")
-            symulowana = b.polacz(symulowana, ndf, nazwa)
-
-        if nowe and st.button("Dodaj do bazy", type="primary"):
-            b.zapisz_baze(symulowana)
-            st.cache_data.clear()
-            st.success("Baza zaktualizowana.")
-            st.rerun()
-
+        d = b.daty(df).dropna()
+        zakres = f", publikacje: {d.min():%d.%m.%Y} – {d.max():%d.%m.%Y}" if len(d) else ""
+        st.write(f"Postów w bazie: **{len(df)}**{zakres}")
+        if "_zrodlo" in df.columns:
+            st.caption("Pliki: " + ", ".join(sorted(df["_zrodlo"].dropna().unique())))
+        if len(d):
+            mies = d.dt.to_period("M").value_counts().sort_index()
+            st.caption("Posty wg miesięcy: " + ", ".join(f"{k}: {v}" for k, v in mies.items()))
 
 # ---------- UI ----------
 
